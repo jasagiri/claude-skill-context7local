@@ -1,0 +1,525 @@
+#!/bin/bash
+# context7local — Extract public API signatures from local projects
+#
+# Generates ~/.context7/<project>.md for each project in a source tree.
+# Zero dependencies. Works with 15+ languages. No server required.
+#
+# Usage:
+#   context7local sync [--source-dir <path>] [--output-dir <path>] [--lang <lang|all>]
+#   context7local list
+#   context7local get <project-name>
+#   context7local search <keyword>
+
+set -uo pipefail
+
+VERSION="0.1.0"
+OUTPUT_DIR="${CONTEXT7_DIR:-${HOME}/.context7}"
+SOURCE_DIR="${CONTEXT7_SOURCE:-$(pwd)}"
+LANG_FILTER="all"
+DATE=$(date +%F)
+
+# ── Language Extractors ──────────────────────────────────────────────────
+# Each extractor takes a file path and outputs public API signatures.
+
+extract_nim() {
+  local f="$1"
+  grep -n '^\s*\w\+\*\s*=\s*\(object\|enum\|ref\|distinct\|tuple\)' "$f" 2>/dev/null || true
+  grep -n 'proc \|func \|method \|template \|macro \|converter ' "$f" 2>/dev/null | grep '\*(' 2>/dev/null || true
+}
+
+extract_python() {
+  local f="$1"
+  grep -n '^class [A-Z]' "$f" 2>/dev/null || true
+  grep -n '^def [a-zA-Z]' "$f" 2>/dev/null || true
+  grep -n '    def [a-zA-Z]' "$f" 2>/dev/null | grep -v '    def _' 2>/dev/null || true
+}
+
+extract_rust() {
+  local f="$1"
+  grep -n '^pub struct \|^pub enum \|^pub trait \|^pub type \|^pub union ' "$f" 2>/dev/null || true
+  grep -n 'pub fn \|pub async fn \|pub const fn \|pub unsafe fn ' "$f" 2>/dev/null || true
+}
+
+extract_go() {
+  local f="$1"
+  grep -n '^type [A-Z]' "$f" 2>/dev/null || true
+  grep -n '^func [A-Z]\|^func (.*) [A-Z]' "$f" 2>/dev/null || true
+}
+
+extract_typescript() {
+  local f="$1"
+  grep -n '^export \(type\|interface\|class\|function\|const\|enum\|abstract\|async function\) ' "$f" 2>/dev/null || true
+  grep -n '^export default ' "$f" 2>/dev/null || true
+}
+
+extract_java() {
+  local f="$1"
+  grep -n 'public class \|public interface \|public enum \|public record \|public abstract class ' "$f" 2>/dev/null || true
+  grep -n 'public .*(.*)' "$f" 2>/dev/null | grep -v '^\s*//' 2>/dev/null || true
+}
+
+extract_kotlin() {
+  local f="$1"
+  grep -n '^class \|^data class \|^sealed class \|^interface \|^object \|^enum class \|^abstract class ' "$f" 2>/dev/null || true
+  grep -n '^fun \|^suspend fun \|^inline fun \|^operator fun ' "$f" 2>/dev/null || true
+  grep -n '    fun \|    suspend fun ' "$f" 2>/dev/null | grep -v 'private ' 2>/dev/null || true
+}
+
+extract_swift() {
+  local f="$1"
+  grep -n '^public class \|^public struct \|^public enum \|^public protocol \|^open class \|^public actor ' "$f" 2>/dev/null || true
+  grep -n '^public func \|^open func \|^public static func \|^public init(' "$f" 2>/dev/null || true
+  grep -n '    public func \|    open func ' "$f" 2>/dev/null || true
+}
+
+extract_csharp() {
+  local f="$1"
+  grep -n 'public class \|public interface \|public struct \|public enum \|public record \|public abstract class ' "$f" 2>/dev/null || true
+  grep -n 'public .*(.*)' "$f" 2>/dev/null | grep -v '^\s*//' 2>/dev/null || true
+}
+
+extract_ruby() {
+  local f="$1"
+  grep -n '^class \|^module ' "$f" 2>/dev/null || true
+  grep -n '  def [a-zA-Z]' "$f" 2>/dev/null | grep -v '  def _' 2>/dev/null || true
+  grep -n '^  def self\.' "$f" 2>/dev/null || true
+}
+
+extract_elixir() {
+  local f="$1"
+  grep -n '^defmodule ' "$f" 2>/dev/null || true
+  grep -n '  def [a-zA-Z]\|  defmacro [a-zA-Z]' "$f" 2>/dev/null | grep -v '  defp ' 2>/dev/null || true
+  grep -n '  @spec ' "$f" 2>/dev/null || true
+}
+
+extract_scala() {
+  local f="$1"
+  grep -n '^class \|^case class \|^trait \|^object \|^sealed trait \|^abstract class \|^enum ' "$f" 2>/dev/null || true
+  grep -n '  def [a-zA-Z]' "$f" 2>/dev/null | grep -v '  private ' 2>/dev/null || true
+}
+
+extract_dart() {
+  local f="$1"
+  grep -n '^class \|^abstract class \|^mixin \|^enum \|^extension \|^typedef ' "$f" 2>/dev/null || true
+  grep -n '^[A-Za-z].*(.*)' "$f" 2>/dev/null | grep -v '^_\|^\s*//' 2>/dev/null || true
+}
+
+extract_zig() {
+  local f="$1"
+  grep -n '^pub fn \|^pub const \|^pub var ' "$f" 2>/dev/null || true
+  grep -n '^\s*pub const.*= struct\|^\s*pub const.*= enum\|^\s*pub const.*= union' "$f" 2>/dev/null || true
+}
+
+extract_c_header() {
+  local f="$1"
+  # Function declarations (not definitions with {)
+  grep -n '^[A-Za-z_].*(.*);\s*$' "$f" 2>/dev/null || true
+  grep -n '^typedef \|^struct [A-Z]\|^enum [A-Z]' "$f" 2>/dev/null || true
+}
+
+extract_cpp_header() {
+  local f="$1"
+  grep -n '^class \|^struct \|^enum \|^namespace \|^template' "$f" 2>/dev/null || true
+  grep -n '^\s*[a-zA-Z_].*(.*);\s*$\|^\s*virtual \|^\s*static ' "$f" 2>/dev/null || true
+}
+
+extract_haskell() {
+  local f="$1"
+  # Type signatures (public by default in Haskell)
+  grep -n '^[a-z][a-zA-Z0-9_]*\s*::' "$f" 2>/dev/null || true
+  grep -n '^data \|^type \|^newtype \|^class \|^instance ' "$f" 2>/dev/null || true
+}
+
+extract_ocaml() {
+  local f="$1"
+  grep -n '^val \|^type \|^module \|^let [a-z]' "$f" 2>/dev/null || true
+}
+
+extract_lua() {
+  local f="$1"
+  # Module pattern: M.func = function
+  grep -n '^function [A-Z]\|^function M\.\|^\w\+\.\w\+ = function' "$f" 2>/dev/null || true
+  grep -n '^local function [a-zA-Z]' "$f" 2>/dev/null || true
+}
+
+extract_php() {
+  local f="$1"
+  grep -n 'public function \|public static function ' "$f" 2>/dev/null || true
+  grep -n '^class \|^interface \|^trait \|^enum ' "$f" 2>/dev/null || true
+}
+
+extract_julia() {
+  local f="$1"
+  grep -n '^function [a-zA-Z]\|^struct \|^abstract type \|^mutable struct ' "$f" 2>/dev/null || true
+  grep -n '^export ' "$f" 2>/dev/null || true
+}
+
+extract_gleam() {
+  local f="$1"
+  grep -n '^pub type \|^pub fn \|^pub const \|^pub opaque type ' "$f" 2>/dev/null || true
+}
+
+extract_egison() {
+  local f="$1"
+  # Top-level definitions: def name :=
+  grep -n '^def [a-zA-Z]' "$f" 2>/dev/null || true
+  # Matcher definitions
+  grep -n '^matcher ' "$f" 2>/dev/null || true
+}
+
+# ── Core Functions ───────────────────────────────────────────────────────
+
+detect_language() {
+  local dir="$1"
+  if find "$dir" -maxdepth 3 -name "*.nimble" 2>/dev/null | head -1 | grep -q .; then echo "nim"
+  elif find "$dir" -maxdepth 3 -name "Cargo.toml" 2>/dev/null | head -1 | grep -q .; then echo "rust"
+  elif find "$dir" -maxdepth 3 -name "go.mod" 2>/dev/null | head -1 | grep -q .; then echo "go"
+  elif find "$dir" -maxdepth 2 -name "*.sbt" 2>/dev/null | head -1 | grep -q .; then echo "scala"
+  elif find "$dir" -maxdepth 2 -name "build.gradle*" 2>/dev/null | head -1 | grep -q .; then
+    if find "$dir" -maxdepth 3 -name "*.kt" 2>/dev/null | head -1 | grep -q .; then echo "kotlin"
+    else echo "java"
+    fi
+  elif find "$dir" -maxdepth 2 -name "pom.xml" 2>/dev/null | head -1 | grep -q .; then echo "java"
+  elif find "$dir" -maxdepth 2 -name "Package.swift" 2>/dev/null | head -1 | grep -q .; then echo "swift"
+  elif find "$dir" -maxdepth 2 -name "*.csproj" -o -name "*.sln" 2>/dev/null | head -1 | grep -q .; then echo "csharp"
+  elif find "$dir" -maxdepth 2 -name "mix.exs" 2>/dev/null | head -1 | grep -q .; then echo "elixir"
+  elif find "$dir" -maxdepth 2 -name "Gemfile" 2>/dev/null | head -1 | grep -q .; then echo "ruby"
+  elif find "$dir" -maxdepth 2 -name "pubspec.yaml" 2>/dev/null | head -1 | grep -q .; then echo "dart"
+  elif find "$dir" -maxdepth 2 -name "build.zig" 2>/dev/null | head -1 | grep -q .; then echo "zig"
+  elif find "$dir" -maxdepth 2 -name "*.cabal" -o -name "stack.yaml" 2>/dev/null | head -1 | grep -q .; then echo "haskell"
+  elif find "$dir" -maxdepth 2 -name "dune-project" 2>/dev/null | head -1 | grep -q .; then echo "ocaml"
+  elif find "$dir" -maxdepth 2 -name "composer.json" 2>/dev/null | head -1 | grep -q .; then echo "php"
+  elif find "$dir" -maxdepth 2 -name "Project.toml" 2>/dev/null | head -1 | grep -q .; then echo "julia"
+  elif find "$dir" -maxdepth 2 -name "gleam.toml" 2>/dev/null | head -1 | grep -q .; then echo "gleam"
+  elif find "$dir" -maxdepth 3 -name "*.egi" 2>/dev/null | head -1 | grep -q .; then echo "egison"
+  elif find "$dir" -maxdepth 2 -name "CMakeLists.txt" -o -name "Makefile" 2>/dev/null | head -1 | grep -q .; then
+    if find "$dir" -maxdepth 3 -name "*.hpp" -o -name "*.cpp" 2>/dev/null | head -1 | grep -q .; then echo "cpp"
+    elif find "$dir" -maxdepth 3 -name "*.h" -o -name "*.c" 2>/dev/null | head -1 | grep -q .; then echo "c"
+    else echo "unknown"
+    fi
+  elif find "$dir" -maxdepth 3 -name "package.json" 2>/dev/null | head -1 | grep -q .; then echo "typescript"
+  elif find "$dir" -maxdepth 3 -name "setup.py" -o -name "pyproject.toml" 2>/dev/null | head -1 | grep -q .; then echo "python"
+  else echo "unknown"
+  fi
+}
+
+get_file_pattern() {
+  case "$1" in
+    nim) echo "*.nim" ;;
+    python) echo "*.py" ;;
+    rust) echo "*.rs" ;;
+    go) echo "*.go" ;;
+    typescript) echo "*.ts" ;;
+    java) echo "*.java" ;;
+    kotlin) echo "*.kt" ;;
+    swift) echo "*.swift" ;;
+    csharp) echo "*.cs" ;;
+    ruby) echo "*.rb" ;;
+    elixir) echo "*.ex" ;;
+    scala) echo "*.scala" ;;
+    dart) echo "*.dart" ;;
+    zig) echo "*.zig" ;;
+    c) echo "*.h" ;;
+    cpp) echo "*.hpp" ;;
+    haskell) echo "*.hs" ;;
+    ocaml) echo "*.mli" ;;
+    lua) echo "*.lua" ;;
+    php) echo "*.php" ;;
+    julia) echo "*.jl" ;;
+    gleam) echo "*.gleam" ;;
+    egison) echo "*.egi" ;;
+    *) echo "" ;;
+  esac
+}
+
+get_src_dir() {
+  local dir="$1"
+  local lang="$2"
+  case "$lang" in
+    nim|rust|typescript|java|kotlin|swift|dart|zig)
+      if [[ -d "$dir/src" ]]; then echo "$dir/src"; else echo ""; fi ;;
+    go) echo "$dir" ;;
+    python)
+      local name=$(basename "$dir")
+      if [[ -d "$dir/src/$name" ]]; then echo "$dir/src/$name"
+      elif [[ -d "$dir/src" ]]; then echo "$dir/src"
+      elif [[ -d "$dir/$name" ]]; then echo "$dir/$name"
+      else echo "$dir"
+      fi ;;
+    elixir)
+      if [[ -d "$dir/lib" ]]; then echo "$dir/lib"; else echo "$dir"; fi ;;
+    ruby)
+      if [[ -d "$dir/lib" ]]; then echo "$dir/lib"; else echo "$dir"; fi ;;
+    scala)
+      if [[ -d "$dir/src/main/scala" ]]; then echo "$dir/src/main/scala"
+      elif [[ -d "$dir/src" ]]; then echo "$dir/src"
+      else echo "$dir"
+      fi ;;
+    csharp)
+      if [[ -d "$dir/src" ]]; then echo "$dir/src"; else echo "$dir"; fi ;;
+    c|cpp)
+      if [[ -d "$dir/include" ]]; then echo "$dir/include"
+      elif [[ -d "$dir/src" ]]; then echo "$dir/src"
+      else echo "$dir"
+      fi ;;
+    haskell)
+      if [[ -d "$dir/src" ]]; then echo "$dir/src"
+      elif [[ -d "$dir/lib" ]]; then echo "$dir/lib"
+      else echo "$dir"
+      fi ;;
+    ocaml)
+      if [[ -d "$dir/lib" ]]; then echo "$dir/lib"
+      elif [[ -d "$dir/src" ]]; then echo "$dir/src"
+      else echo "$dir"
+      fi ;;
+    gleam)
+      if [[ -d "$dir/src" ]]; then echo "$dir/src"
+      else echo "$dir"
+      fi ;;
+    lua|php|julia|egison)
+      if [[ -d "$dir/src" ]]; then echo "$dir/src"
+      elif [[ -d "$dir/lib" ]]; then echo "$dir/lib"
+      else echo "$dir"
+      fi ;;
+    *) echo "" ;;
+  esac
+}
+
+get_description() {
+  local dir="$1"
+  local lang="$2"
+  case "$lang" in
+    nim)
+      local nimble=$(find "$dir" -maxdepth 1 -name "*.nimble" 2>/dev/null | head -1)
+      [[ -n "$nimble" ]] && grep -m1 'description' "$nimble" 2>/dev/null | sed 's/.*= *"//' | sed 's/".*//' || true ;;
+    rust)
+      [[ -f "$dir/Cargo.toml" ]] && grep -m1 '^description' "$dir/Cargo.toml" 2>/dev/null | sed 's/.*= *"//' | sed 's/".*//' || true ;;
+    go)
+      [[ -f "$dir/go.mod" ]] && head -1 "$dir/go.mod" 2>/dev/null | sed 's/module //' || true ;;
+    python)
+      [[ -f "$dir/pyproject.toml" ]] && grep -m1 '^description' "$dir/pyproject.toml" 2>/dev/null | sed 's/.*= *"//' | sed 's/".*//' || true ;;
+    typescript)
+      [[ -f "$dir/package.json" ]] && python3 -c "import json; d=json.load(open('$dir/package.json')); print(d.get('description',''))" 2>/dev/null || true ;;
+    java|kotlin)
+      [[ -f "$dir/build.gradle" ]] && grep -m1 'description' "$dir/build.gradle" 2>/dev/null | sed 's/.*= *"//' | sed 's/".*//' || true ;;
+    swift)
+      [[ -f "$dir/Package.swift" ]] && grep -m1 'name:' "$dir/Package.swift" 2>/dev/null | sed 's/.*name: *"//' | sed 's/".*//' || true ;;
+    elixir)
+      [[ -f "$dir/mix.exs" ]] && grep -m1 'description:' "$dir/mix.exs" 2>/dev/null | sed 's/.*description: *"//' | sed 's/".*//' || true ;;
+    ruby)
+      local gemspec=$(find "$dir" -maxdepth 1 -name "*.gemspec" 2>/dev/null | head -1)
+      [[ -n "$gemspec" ]] && grep -m1 'summary' "$gemspec" 2>/dev/null | sed 's/.*= *"//' | sed 's/".*//' || true ;;
+    gleam)
+      [[ -f "$dir/gleam.toml" ]] && grep -m1 '^description' "$dir/gleam.toml" 2>/dev/null | sed 's/.*= *"//' | sed 's/".*//' || true ;;
+    *) true ;;
+  esac
+}
+
+extract_project() {
+  local project_dir="$1"
+  local project_name="$2"
+  local outfile="${OUTPUT_DIR}/${project_name}.md"
+
+  local lang=$(detect_language "$project_dir")
+  if [[ "$lang" == "unknown" ]]; then return; fi
+  if [[ "$LANG_FILTER" != "all" && "$lang" != "$LANG_FILTER" ]]; then return; fi
+
+  local src_dir=$(get_src_dir "$project_dir" "$lang")
+  [[ -z "$src_dir" || ! -d "$src_dir" ]] && return
+
+  local pattern=$(get_file_pattern "$lang")
+  [[ -z "$pattern" ]] && return
+
+  local files
+  files=$(find "$src_dir" -name "$pattern" \
+    -not -path "*/test*" -not -path "*/__pycache__/*" \
+    -not -path "*/target/*" -not -path "*/node_modules/*" \
+    -not -path "*/.build/*" -not -path "*/build/*" \
+    -not -path "*/vendor/*" -not -path "*/_build/*" \
+    2>/dev/null | sort | head -150)
+  [[ -z "$files" ]] && return
+
+  echo "# ${project_name} (${lang}) — API Reference" > "$outfile"
+  echo "Updated: ${DATE}" >> "$outfile"
+  echo "" >> "$outfile"
+
+  local desc=$(get_description "$project_dir" "$lang")
+  if [[ -n "$desc" ]]; then
+    echo "> ${desc}" >> "$outfile"
+    echo "" >> "$outfile"
+  fi
+
+  while IFS= read -r f; do
+    local rel_path="${f#$src_dir/}"
+    local signatures
+    case "$lang" in
+      nim) signatures=$(extract_nim "$f") ;;
+      python) signatures=$(extract_python "$f") ;;
+      rust) signatures=$(extract_rust "$f") ;;
+      go) signatures=$(extract_go "$f") ;;
+      typescript) signatures=$(extract_typescript "$f") ;;
+      java) signatures=$(extract_java "$f") ;;
+      kotlin) signatures=$(extract_kotlin "$f") ;;
+      swift) signatures=$(extract_swift "$f") ;;
+      csharp) signatures=$(extract_csharp "$f") ;;
+      ruby) signatures=$(extract_ruby "$f") ;;
+      elixir) signatures=$(extract_elixir "$f") ;;
+      scala) signatures=$(extract_scala "$f") ;;
+      dart) signatures=$(extract_dart "$f") ;;
+      zig) signatures=$(extract_zig "$f") ;;
+      c) signatures=$(extract_c_header "$f") ;;
+      cpp) signatures=$(extract_cpp_header "$f") ;;
+      haskell) signatures=$(extract_haskell "$f") ;;
+      ocaml) signatures=$(extract_ocaml "$f") ;;
+      lua) signatures=$(extract_lua "$f") ;;
+      php) signatures=$(extract_php "$f") ;;
+      julia) signatures=$(extract_julia "$f") ;;
+      gleam) signatures=$(extract_gleam "$f") ;;
+      egison) signatures=$(extract_egison "$f") ;;
+    esac
+
+    if [[ -n "$signatures" ]]; then
+      echo "## ${rel_path}" >> "$outfile"
+      echo "\`\`\`${lang}" >> "$outfile"
+      echo "$signatures" >> "$outfile"
+      echo "\`\`\`" >> "$outfile"
+      echo "" >> "$outfile"
+    fi
+  done <<< "$files"
+}
+
+# ── Commands ─────────────────────────────────────────────────────────────
+
+cmd_sync() {
+  mkdir -p "$OUTPUT_DIR"
+  local count=0
+
+  for candidate in "$SOURCE_DIR"/*/; do
+    [[ -d "$candidate" ]] || continue
+    local name=$(basename "$candidate")
+    [[ "$name" == _* || "$name" == "build" || "$name" == "docs" || "$name" == "node_modules" || "$name" == ".git" ]] && continue
+
+    if [[ -d "$candidate/src" || -f "$candidate/Cargo.toml" || -f "$candidate/go.mod" || \
+          -f "$candidate/package.json" || -f "$candidate/pyproject.toml" || \
+          -f "$candidate/mix.exs" || -f "$candidate/build.zig" || \
+          -f "$candidate/Package.swift" || -f "$candidate/CMakeLists.txt" ]]; then
+      extract_project "$candidate" "$name"
+      count=$((count + 1))
+    else
+      for sub in "$candidate"/*/; do
+        [[ -d "$sub" ]] || continue
+        local subname=$(basename "$sub")
+        [[ "$subname" == _* || "$subname" == "build" || "$subname" == "docs" ]] && continue
+        extract_project "$sub" "$subname"
+        count=$((count + 1))
+      done
+    fi
+  done
+
+  echo "Synced ${count} projects to ${OUTPUT_DIR}/"
+}
+
+cmd_list() {
+  if [[ ! -d "$OUTPUT_DIR" ]]; then
+    echo "No context7 data. Run: context7local sync"
+    exit 1
+  fi
+  for f in "$OUTPUT_DIR"/*.md; do
+    [[ -f "$f" ]] || continue
+    local name=$(basename "$f" .md)
+    local lang=$(head -1 "$f" | sed 's/.*(\(.*\)).*/\1/' | cut -d' ' -f1)
+    local desc=$(grep '^>' "$f" | head -1 | sed 's/^> //')
+    printf "%-30s %-12s %s\n" "$name" "($lang)" "$desc"
+  done
+}
+
+cmd_get() {
+  local name="$1"
+  if [[ -z "$name" ]]; then echo "Usage: context7local get <project-name>"; exit 1; fi
+  local file="${OUTPUT_DIR}/${name}.md"
+  if [[ -f "$file" ]]; then
+    cat "$file"
+  else
+    echo "Project not found: ${name}"
+    echo "Similar:"
+    ls "$OUTPUT_DIR"/*.md 2>/dev/null | xargs -I{} basename {} .md | grep -i "$name" || echo "  (none)"
+    exit 1
+  fi
+}
+
+cmd_search() {
+  local keyword="$1"
+  if [[ -z "$keyword" ]]; then echo "Usage: context7local search <keyword>"; exit 1; fi
+  grep -rl "$keyword" "$OUTPUT_DIR"/*.md 2>/dev/null | while read -r f; do
+    local name=$(basename "$f" .md)
+    echo "=== $name ==="
+    grep -n "$keyword" "$f" | head -5
+    echo ""
+  done
+}
+
+cmd_help() {
+  cat << 'HELP'
+context7local — Local API reference for AI coding assistants (v1.1.0)
+
+Commands:
+  sync      Extract API signatures from local projects
+  list      List available project references
+  get       Show API reference for a project
+  search    Search across all project APIs
+
+Options:
+  --source-dir <path>   Source directory to scan (default: cwd or CONTEXT7_SOURCE)
+  --output-dir <path>   Output directory (default: ~/.context7 or CONTEXT7_DIR)
+  --lang <language>     Filter: nim, python, rust, go, typescript, java, kotlin,
+                        swift, csharp, ruby, elixir, scala, dart, zig, c, cpp,
+                        haskell, ocaml, lua, php, julia, gleam, egison,
+                        all (default: all)
+
+Environment:
+  CONTEXT7_SOURCE       Default source directory
+  CONTEXT7_DIR          Default output directory
+
+Examples:
+  context7local sync --source-dir ~/myorg/sources
+  context7local sync --lang rust
+  context7local list
+  context7local get my-library
+  context7local search "HttpClient"
+HELP
+}
+
+# ── Main ─────────────────────────────────────────────────────────────────
+
+main() {
+  # Handle global flags before command
+  case "${1:-}" in
+    --version) echo "context7local ${VERSION}"; exit 0 ;;
+    --help|-h) cmd_help; exit 0 ;;
+  esac
+
+  local cmd="${1:-help}"
+  shift 2>/dev/null || true
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --source-dir) SOURCE_DIR="$2"; shift 2 ;;
+      --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
+      --lang) LANG_FILTER="$2"; shift 2 ;;
+      --version) echo "context7local ${VERSION}"; exit 0 ;;
+      --help|-h) cmd_help; exit 0 ;;
+      *) break ;;
+    esac
+  done
+
+  case "$cmd" in
+    sync) cmd_sync ;;
+    list) cmd_list ;;
+    get) cmd_get "${1:-}" ;;
+    search) cmd_search "${1:-}" ;;
+    help|--help|-h) cmd_help ;;
+    *) echo "Unknown command: $cmd"; cmd_help; exit 1 ;;
+  esac
+}
+
+main "$@"

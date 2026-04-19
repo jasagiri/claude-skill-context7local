@@ -2,6 +2,7 @@
 name: context7local
 description: "Look up internal/private library APIs from ~/.context7/ local index. TRIGGER when: user references an internal library, needs API signatures for a dependency, or asks about available functions in a local package. Use for private libs that Context7 SaaS doesn't cover."
 argument-hint: "<library-name> [search-query]"
+last-reviewed: 2026-04-12
 ---
 
 # Context7 Local — Internal Library API Lookup

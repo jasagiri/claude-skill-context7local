@@ -2,7 +2,7 @@
 name: context7local
 description: "Look up internal/private library APIs from ~/.context7/ local index. TRIGGER when: user references an internal library, needs API signatures for a dependency, or asks about available functions in a local package. Use for private libs that Context7 SaaS doesn't cover."
 argument-hint: "<library-name> [search-query]"
-last-reviewed: 2026-04-12
+last-reviewed: 2026-12-13
 ---
 
 # Context7 Local — Internal Library API Lookup
@@ -55,10 +55,21 @@ Grep で `~/.context7/` 内を横断検索:
 
 ## 同期が古い場合
 
-`Updated:` 日付が1週間以上前の場合、同期を提案:
-```
-context7local data is from <date>. Run `! context7local sync --source-dir <path>` to update.
-```
+`Updated:` は、その API が最後に書き直された日で、最後に確かめた時刻は `~/.context7/.last-sync` (epoch 秒)。
+変わったファイルの無いパッケージは書き直さないので、`Updated:` が古いだけでは古いと言えない。
+`.last-sync` が 1 日以上前なら同期する: `context7local sync --source-dir <path>` (変わったものだけ読む)。
+
+索引は手元のファイルから作る。作業コピーが main より古ければ、索引も古い。`Source:` の行が読んだ場所を示す。
+
+---
+
+## API が変わったとき
+
+1. `context7local changes --for .` — このプロジェクトが依存するパッケージのうち、最近 7 日で API が消えた・変わったもの
+2. `context7local changes <package>` — 消えた宣言 (`-`) と増えた宣言 (`+`)
+3. `-` の名前を使っている所を検索し、新しい宣言に合わせて直す。直した後にビルドと試験を流す
+
+消えたパッケージの最後の索引は `~/.context7/.stale/` にある。
 
 ---
 

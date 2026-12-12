@@ -6,27 +6,148 @@
 #
 # Usage:
 #   context7local sync [--source-dir <path>] [--output-dir <path>] [--lang <lang|all>]
+#   context7local changes [<project-name>] [--for <dir>] [--days <n>]
 #   context7local list
 #   context7local get <project-name>
 #   context7local search <keyword>
 
 set -uo pipefail
 
-VERSION="0.1.0"
+VERSION="0.2.0"
+# The layout of a reference. Raise it when an extractor changes what it prints, so that the
+# difference is not recorded as a change of the API.
+FORMAT=3
 OUTPUT_DIR="${CONTEXT7_DIR:-${HOME}/.context7}"
 SOURCE_DIR="${CONTEXT7_SOURCE:-$(pwd)}"
 LANG_FILTER="all"
+SOURCE_DIRS=()
+EXCLUDES=()
+FORCE=""
+FOR_DIR=""
+DAYS=7
 DATE=$(date +%F)
 
 # ── Language Extractors ──────────────────────────────────────────────────
 # Each extractor takes a file path and outputs public API signatures.
 
-extract_nim() {
-  local f="$1"
-  # A generic's parameters and a pragma stand between the `*` and what follows:
-  # `Gen*[T] = proc …`, `Mode* {.pure.} = enum`, `proc forAll*[T](…)`.
-  grep -nE '^\s*\w+\*\s*(\[[^]]*\])?\s*(\{\.[^}]*\.\})?\s*=\s*(object|enum|ref|distinct|tuple|proc|concept)' "$f" 2>/dev/null || true
-  grep -nE '^\s*(proc|func|method|template|macro|converter|iterator) ' "$f" 2>/dev/null | grep -E '\*(\(|\[)' 2>/dev/null || true
+# Nim: one awk program over all files of a package. A declaration may span lines, so it is
+# read to the end of its brackets and cut at the `=` that starts its body; a type brings its
+# enum values and exported fields, because a caller names those too. Prints the file headings.
+# Members are indented by four spaces: `changes` relies on that to name their type.
+NIM_AWK='
+function indentOf(s) { match(s, /^[ \t]*/); return RLENGTH }
+function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+# Append one source line to sig. Sets done when the body starts (only with stopeq).
+function add(s,   i, n, c, p, e) {
+  n = length(s); sig = sig " "
+  for (i = 1; i <= n; i++) {
+    c = substr(s, i, 1)
+    if (inq) {
+      sig = sig c
+      if (c == "\\") { i++; sig = sig substr(s, i, 1) } else if (c == "\"") inq = 0
+      continue
+    }
+    if (c == "\"") inq = 1
+    else if (c == BQ) {
+      e = index(substr(s, i + 1), BQ)
+      if (e > 0) { sig = sig substr(s, i, e + 1); i += e; continue }
+    } else if (c == SQ) {
+      p = i > 1 ? substr(s, i - 1, 1) : " "
+      if (p !~ /[A-Za-z0-9_]/) {
+        e = substr(s, i + 1, 1) == "\\" ? index(substr(s, i + 3), SQ) + 2 : index(substr(s, i + 2), SQ) + 1
+        sig = sig substr(s, i, e + 1); i += e; continue
+      }
+    } else if (c == "#") break
+    else if (c ~ /[(\[{]/) depth++
+    else if (c ~ /[)\]}]/) depth--
+    else if (c == "=" && stopeq && depth == 0) { done = 1; break }
+    sig = sig c
+  }
+}
+function tidy(s) {
+  gsub(/[ \t\r]+/, " ", s); gsub(/\( /, "(", s); gsub(/ \)/, ")", s); return trim(s)
+}
+function out(n, s, member) {
+  if (!headed) { print "## " rel; print F3 "nim"; headed = 1 }
+  print n ":" (member ? "    " : "") s
+}
+function closeFile() { if (headed) { print F3; print "" } headed = 0 }
+function start(m, s, eq) { mode = m; sig = ""; depth = 0; inq = 0; done = 0; waits = 0; at = FNR; stopeq = eq; add(s); settle() }
+function settle(   t) {
+  if (done) { flush(); return }
+  if (depth > 0 || inq) return
+  t = trim(sig)
+  if (mode == "exp") { if (t !~ /,$/) flush(); return }
+  if (t ~ /(=|,|:|\||->| or)$/) return
+  waits = 1
+}
+function flush(   s) {
+  if (mode == "") return
+  s = tidy(sig)
+  if (mode == "type") {
+    kind = ""; casepub = 0
+    if (match(s, /= *((ref|ptr) +)?(object|enum|tuple|concept)/)) {
+      kind = substr(s, RSTART, RLENGTH); sub(/.* |=/, "", kind)
+    }
+    out(at, s, 0)
+  } else out(at, s, mode == "field")
+  mode = ""; waits = 0
+}
+function member(s,   t) {
+  t = s; sub(/^of [^:]*: */, "", t)
+  if (t ~ /^case /) { casepub = t ~ /^case +[^:]*\*/; if (casepub) start("field", s, 0); return }
+  if (kind == "enum" || kind == "tuple" || kind == "concept") { start("field", s, 0); return }
+  if (kind != "object") return
+  if (index(t, ":") && substr(t, 1, index(t, ":")) ~ /\*/) { start("field", s, 0); return }
+  if (casepub && (s ~ /^of .*: *(#.*)?$/ || s ~ /^else: *(#.*)?$/)) start("field", s, 0)
+}
+function entry(s) {
+  if (s ~ ("^" BQ "?[A-Za-z_][A-Za-z0-9_]*" BQ "?\\*")) {
+    if (sect == "type") { active = 1; start("type", s, 0) }
+    else { s = tidy(s); sub(/ +##? .*$/, "", s); if (length(s) > 160) { s = substr(s, 1, 157); sub(/[\300-\377][\200-\277]*$/, "", s); s = s "..." } out(FNR, s, 0) }
+  } else { active = 0; kind = "" }
+}
+function line(raw,   ind, s) {
+  if (incomment) { if (index(raw, "]#")) incomment = 0; return }
+  if (inthree) { if (gsub(Q3, Q3, raw) % 2 == 1) inthree = 0; return }
+  s = trim(raw); sub(/\r$/, "", s)
+  if (s ~ /^##?\[/) { if (!index(raw, "]#")) incomment = 1; return }
+  if (mode != "") {
+    if (!waits) { if (s != "" && s !~ /^#/) { add(s); settle() } return }
+    if (s ~ /^(\{\.|:|=[^=]|=$)/) { waits = 0; add(s); settle(); return }
+    flush()
+  }
+  if (s == "" || s ~ /^#/) return
+  ind = indentOf(raw)
+  if (s ~ /^(proc|func|method|template|macro|converter|iterator)[ \t]/) {
+    sect = ""
+    if (s ~ ("^[a-z]+[ \t]+(" BQ "[^" BQ "]+" BQ "|[A-Za-z_][A-Za-z0-9_]*)\\*")) start("sig", s, 1)
+  } else if (s ~ /^(type|const|let|var)([ \t]|$)/) {
+    sect = s; sub(/[ \t].*/, "", sect); sectind = ind; entind = -1; active = 0; kind = ""
+    if (s != sect) { sub(/^[a-z]+[ \t]+/, "", s); if (s !~ /^#/) { entind = ind; entry(s) } }
+  } else if (s ~ /^export[ \t]/ && ind == 0) { sect = ""; start("exp", s, 0) }
+  else if (sect != "") {
+    if (ind <= sectind) sect = ""
+    else {
+      if (entind < 0) entind = ind
+      if (ind <= entind) entry(s)
+      else if (active) member(s)
+    }
+  }
+  if (gsub(Q3, Q3, raw) % 2 == 1) inthree = 1
+}
+BEGIN { BQ = sprintf("%c", 96); SQ = sprintf("%c", 39); F3 = BQ BQ BQ; Q3 = "\"\"\"" }
+FNR == 1 {
+  flush(); closeFile(); rel = substr(FILENAME, length(ROOT) + 2)
+  sect = ""; incomment = 0; inthree = 0; active = 0; kind = ""
+}
+{ line($0) }
+END { flush(); closeFile() }
+'
+
+extract_nim_package() {
+  local root="$1"
+  tr '\n' '\0' | LC_ALL=C xargs -0 awk -v ROOT="$root" "$NIM_AWK"
 }
 
 extract_python() {
@@ -171,36 +292,39 @@ extract_egison() {
 
 # ── Core Functions ───────────────────────────────────────────────────────
 
+# True when find prints anything. Not `find | head | grep -q`: head closes the pipe early, find
+# dies of it, and with pipefail a match then reads as none.
+found() { [[ -n "$(find "$@" 2>/dev/null | head -1)" ]]; }
+
 detect_language() {
   local dir="$1"
-  if find "$dir" -maxdepth 3 -name "*.nimble" 2>/dev/null | head -1 | grep -q .; then echo "nim"
-  elif find "$dir" -maxdepth 3 -name "Cargo.toml" 2>/dev/null | head -1 | grep -q .; then echo "rust"
-  elif find "$dir" -maxdepth 3 -name "go.mod" 2>/dev/null | head -1 | grep -q .; then echo "go"
-  elif find "$dir" -maxdepth 2 -name "*.sbt" 2>/dev/null | head -1 | grep -q .; then echo "scala"
-  elif find "$dir" -maxdepth 2 -name "build.gradle*" 2>/dev/null | head -1 | grep -q .; then
-    if find "$dir" -maxdepth 3 -name "*.kt" 2>/dev/null | head -1 | grep -q .; then echo "kotlin"
+  if found "$dir" -maxdepth 3 -name "*.nimble"; then echo "nim"
+  elif [[ -f "$dir/nim.cfg" || -f "$dir/config.nims" ]] || { [[ -d "$dir/src" ]] && found "$dir/src" -maxdepth 2 -name "*.nim"; }; then echo "nim"
+  elif found "$dir" -maxdepth 3 -name "Cargo.toml"; then echo "rust"
+  elif found "$dir" -maxdepth 3 -name "go.mod"; then echo "go"
+  elif found "$dir" -maxdepth 2 -name "*.sbt"; then echo "scala"
+  elif found "$dir" -maxdepth 2 -name "build.gradle*"; then
+    if found "$dir" -maxdepth 3 -name "*.kt"; then echo "kotlin"
     else echo "java"
     fi
-  elif find "$dir" -maxdepth 2 -name "pom.xml" 2>/dev/null | head -1 | grep -q .; then echo "java"
-  elif find "$dir" -maxdepth 2 -name "Package.swift" 2>/dev/null | head -1 | grep -q .; then echo "swift"
-  elif find "$dir" -maxdepth 2 -name "*.csproj" -o -name "*.sln" 2>/dev/null | head -1 | grep -q .; then echo "csharp"
-  elif find "$dir" -maxdepth 2 -name "mix.exs" 2>/dev/null | head -1 | grep -q .; then echo "elixir"
-  elif find "$dir" -maxdepth 2 -name "Gemfile" 2>/dev/null | head -1 | grep -q .; then echo "ruby"
-  elif find "$dir" -maxdepth 2 -name "pubspec.yaml" 2>/dev/null | head -1 | grep -q .; then echo "dart"
-  elif find "$dir" -maxdepth 2 -name "build.zig" 2>/dev/null | head -1 | grep -q .; then echo "zig"
-  elif find "$dir" -maxdepth 2 -name "*.cabal" -o -name "stack.yaml" 2>/dev/null | head -1 | grep -q .; then echo "haskell"
-  elif find "$dir" -maxdepth 2 -name "dune-project" 2>/dev/null | head -1 | grep -q .; then echo "ocaml"
-  elif find "$dir" -maxdepth 2 -name "composer.json" 2>/dev/null | head -1 | grep -q .; then echo "php"
-  elif find "$dir" -maxdepth 2 -name "Project.toml" 2>/dev/null | head -1 | grep -q .; then echo "julia"
-  elif find "$dir" -maxdepth 2 -name "gleam.toml" 2>/dev/null | head -1 | grep -q .; then echo "gleam"
-  elif find "$dir" -maxdepth 3 -name "*.egi" 2>/dev/null | head -1 | grep -q .; then echo "egison"
-  elif find "$dir" -maxdepth 2 -name "CMakeLists.txt" -o -name "Makefile" 2>/dev/null | head -1 | grep -q .; then
-    if find "$dir" -maxdepth 3 -name "*.hpp" -o -name "*.cpp" 2>/dev/null | head -1 | grep -q .; then echo "cpp"
-    elif find "$dir" -maxdepth 3 -name "*.h" -o -name "*.c" 2>/dev/null | head -1 | grep -q .; then echo "c"
-    else echo "unknown"
-    fi
-  elif find "$dir" -maxdepth 3 -name "package.json" 2>/dev/null | head -1 | grep -q .; then echo "typescript"
-  elif find "$dir" -maxdepth 3 -name "setup.py" -o -name "pyproject.toml" 2>/dev/null | head -1 | grep -q .; then echo "python"
+  elif found "$dir" -maxdepth 2 -name "pom.xml"; then echo "java"
+  elif found "$dir" -maxdepth 2 -name "Package.swift"; then echo "swift"
+  elif found "$dir" -maxdepth 2 -name "*.csproj" -o -name "*.sln"; then echo "csharp"
+  elif found "$dir" -maxdepth 2 -name "mix.exs"; then echo "elixir"
+  elif found "$dir" -maxdepth 2 -name "Gemfile"; then echo "ruby"
+  elif found "$dir" -maxdepth 2 -name "pubspec.yaml"; then echo "dart"
+  elif found "$dir" -maxdepth 2 -name "build.zig"; then echo "zig"
+  elif found "$dir" -maxdepth 2 -name "*.cabal" -o -name "stack.yaml"; then echo "haskell"
+  elif found "$dir" -maxdepth 2 -name "dune-project"; then echo "ocaml"
+  elif found "$dir" -maxdepth 2 -name "composer.json"; then echo "php"
+  elif found "$dir" -maxdepth 2 -name "Project.toml"; then echo "julia"
+  elif found "$dir" -maxdepth 2 -name "gleam.toml"; then echo "gleam"
+  elif found "$dir" -maxdepth 3 -name "*.egi"; then echo "egison"
+  elif found "$dir" -maxdepth 2 -name "CMakeLists.txt" -o -name "Makefile" &&
+    found "$dir" -maxdepth 3 -name "*.hpp" -o -name "*.cpp" -o -name "*.h" -o -name "*.c"; then
+    if found "$dir" -maxdepth 3 -name "*.hpp" -o -name "*.cpp"; then echo "cpp"; else echo "c"; fi
+  elif found "$dir" -maxdepth 3 -name "package.json"; then echo "typescript"
+  elif found "$dir" -maxdepth 3 -name "setup.py" -o -name "pyproject.toml"; then echo "python"
   else echo "unknown"
   fi
 }
@@ -238,7 +362,12 @@ get_src_dir() {
   local dir="$1"
   local lang="$2"
   case "$lang" in
-    nim|rust|typescript|java|kotlin|swift|dart|zig)
+    nim)
+      if [[ -d "$dir/src" ]]; then echo "$dir/src"
+      elif [[ -d "$dir/sources" ]]; then echo "$dir/sources"
+      else echo "$dir"
+      fi ;;
+    rust|typescript|java|kotlin|swift|dart|zig)
       if [[ -d "$dir/src" ]]; then echo "$dir/src"; else echo ""; fi ;;
     go) echo "$dir" ;;
     python)
@@ -317,12 +446,74 @@ get_description() {
   esac
 }
 
+# Directories that hold no API of the package itself.
+SKIP_DIRS=( -name 'test*' -o -name examples -o -name fixtures -o -name node_modules -o -name target \
+  -o -name vendor -o -name 'third*party' -o -name '_*' -o -name '.?*' -o -name 'nimcache*' -o -name __pycache__ )
+
+# The source files of a package, without those of packages nested in it.
+list_files() {
+  local src_dir="$1" pattern="$2" lang="$3"
+  local skip=( "${SKIP_DIRS[@]}" )
+  [[ "$lang" != "nim" ]] && skip+=( -o -name build -o -name dist )
+  find "$src_dir" -mindepth 1 -type d \( "${skip[@]}" \) -prune -o -type f -name "$pattern" -print 2>/dev/null |
+    awk -v own="$src_dir" 'FNR == NR { if (index($0 "/", own "/") == 1 && $0 != own) nested[$0 "/"]; next }
+      { for (n in nested) if (index($0, n) == 1) next; print }' "$WORK/dirs" - | LC_ALL=C sort
+}
+
+# True when the reference must be written again: no file, another layout or source, or a source
+# file or directory newer than it (a directory is newer when a file in it was removed).
+is_outdated() {
+  local outfile="$1" project_dir="$2" src_dir="$3"
+  [[ -f "$outfile" && -z "$FORCE" ]] || return 0
+  [[ "$(sed -n 's/^Source: //p;s/^Format: //p;6q' "$outfile")" == "$project_dir"$'\n'"$FORMAT" ]] || return 0
+  [[ -n "$(find "$project_dir" -maxdepth 1 -type f \( -name '*.nimble' -o -name '*.toml' -o -name '*.json' \) -newer "$outfile" 2>/dev/null | head -1)" ]] && return 0
+  [[ -n "$(find "$src_dir" -mindepth 1 -type d \( "${SKIP_DIRS[@]}" \) -prune -o -newer "$outfile" -print 2>/dev/null | head -1)" ]]
+}
+
+# The API lines of a reference without line numbers, as "file: Type: member" or "file: declaration".
+api_lines() {
+  LC_ALL=C awk '/^## / { f = substr($0, 4); next } /^```/ { next }
+    /^[0-9]+:/ {
+      sub(/^[0-9]+:/, "")
+      if (nim && /^    /) { sub(/^ +/, ""); print f ": " owner ": " $0; next }
+      sub(/^[ \t]+/, ""); print f ": " $0
+      if (nim) { owner = $0; sub(/\*.*/, "", owner) }
+    }
+    NR == 1 { nim = / \(nim\) / }' "$1" | LC_ALL=C sort
+}
+
+# Keep what was removed and added since the last reference, newest first.
+record_changes() {
+  local old="$1" new="$2" name="$3"
+  [[ -f "$old" ]] && [[ "$(sed -n 's/^Format: //p;6q' "$old")" == "$FORMAT" ]] || return 0
+  api_lines "$old" > "$WORK/old"; api_lines "$new" > "$WORK/new"
+  cmp -s "$WORK/old" "$WORK/new" && return 0
+  local log="$OUTPUT_DIR/.changes/$name.md"
+  mkdir -p "$OUTPUT_DIR/.changes"
+  {
+    echo "## ${DATE}"; echo '```diff'
+    LC_ALL=C comm -23 "$WORK/old" "$WORK/new" | sed 's/^/-/'
+    LC_ALL=C comm -13 "$WORK/old" "$WORK/new" | sed 's/^/+/'
+    echo '```'; echo
+    if [[ -f "$log" ]]; then head -4000 "$log"; fi
+  } > "$WORK/log" && mv "$WORK/log" "$log"
+  CHANGED=$((CHANGED + 1))
+}
+
 extract_project() {
   local project_dir="$1"
   local project_name="$2"
   local outfile="${OUTPUT_DIR}/${project_name}.md"
 
-  local lang=$(detect_language "$project_dir")
+  # What was read before and has nothing newer needs no look at its build files.
+  local lang=""
+  [[ -f "$outfile" ]] && lang=$(sed -nE '1s/.* \(([a-z]+)\) .*/\1/p' "$outfile")
+  if [[ -n "$lang" && ( "$LANG_FILTER" == "all" || "$lang" == "$LANG_FILTER" ) ]] &&
+     ! is_outdated "$outfile" "$project_dir" "$(get_src_dir "$project_dir" "$lang")"; then
+    echo "$project_name" >> "$WORK/keep"; return
+  fi
+
+  lang=$(detect_language "$project_dir")
   if [[ "$lang" == "unknown" ]]; then return; fi
   if [[ "$LANG_FILTER" != "all" && "$lang" != "$LANG_FILTER" ]]; then return; fi
 
@@ -332,30 +523,35 @@ extract_project() {
   local pattern=$(get_file_pattern "$lang")
   [[ -z "$pattern" ]] && return
 
-  local files
-  files=$(find "$src_dir" -name "$pattern" \
-    -not -path "*/test*" -not -path "*/__pycache__/*" \
-    -not -path "*/target/*" -not -path "*/node_modules/*" \
-    -not -path "*/.build/*" -not -path "*/build/*" \
-    -not -path "*/vendor/*" -not -path "*/_build/*" \
-    2>/dev/null | sort | head -150)
+  local files=$(list_files "$src_dir" "$pattern" "$lang")
   [[ -z "$files" ]] && return
+  echo "$project_name" >> "$WORK/keep"
 
-  echo "# ${project_name} (${lang}) — API Reference" > "$outfile"
-  echo "Updated: ${DATE}" >> "$outfile"
-  echo "" >> "$outfile"
+  local tmp="$WORK/out"
+  {
+    echo "# ${project_name} (${lang}) — API Reference"
+    echo "Updated: ${DATE}"
+    echo "Source: ${project_dir}"
+    echo "Format: ${FORMAT}"
+    echo ""
+    local desc=$(get_description "$project_dir" "$lang")
+    if [[ -n "$desc" ]]; then echo "> ${desc}"; echo ""; fi
+    if [[ "$lang" == "nim" ]]; then extract_nim_package "$src_dir" <<< "$files"
+    else extract_by_grep "$src_dir" "$lang" <<< "$files"
+    fi
+  } > "$tmp"
+  record_changes "$outfile" "$tmp" "$project_name"
+  # The reference is as old as the start of the run: an edit made meanwhile is still newer.
+  touch -r "$WORK/start" "$tmp" && mv "$tmp" "$outfile"
+  WRITTEN=$((WRITTEN + 1))
+}
 
-  local desc=$(get_description "$project_dir" "$lang")
-  if [[ -n "$desc" ]]; then
-    echo "> ${desc}" >> "$outfile"
-    echo "" >> "$outfile"
-  fi
-
+extract_by_grep() {
+  local src_dir="$1" lang="$2" f
   while IFS= read -r f; do
     local rel_path="${f#$src_dir/}"
     local signatures
     case "$lang" in
-      nim) signatures=$(extract_nim "$f") ;;
       python) signatures=$(extract_python "$f") ;;
       rust) signatures=$(extract_rust "$f") ;;
       go) signatures=$(extract_go "$f") ;;
@@ -381,44 +577,129 @@ extract_project() {
     esac
 
     if [[ -n "$signatures" ]]; then
-      echo "## ${rel_path}" >> "$outfile"
-      echo "\`\`\`${lang}" >> "$outfile"
-      echo "$signatures" >> "$outfile"
-      echo "\`\`\`" >> "$outfile"
-      echo "" >> "$outfile"
+      printf '## %s\n```%s\n%s\n```\n\n' "$rel_path" "$lang" "$signatures"
     fi
-  done <<< "$files"
+  done
 }
 
 # ── Commands ─────────────────────────────────────────────────────────────
 
-cmd_sync() {
-  mkdir -p "$OUTPUT_DIR"
-  local count=0
+# True for a second working copy of a repository: a jj workspace or a git worktree.
+is_second_copy() {
+  [[ -f "$1/.jj/repo" ]] && return 0
+  [[ -f "$1/.git" ]] && grep -q '/worktrees/' "$1/.git"
+}
 
-  for candidate in "$SOURCE_DIR"/*/; do
-    [[ -d "$candidate" ]] || continue
-    local name=$(basename "$candidate")
-    [[ "$name" == _* || "$name" == "build" || "$name" == "docs" || "$name" == "node_modules" || "$name" == ".git" ]] && continue
-
-    if [[ -d "$candidate/src" || -f "$candidate/Cargo.toml" || -f "$candidate/go.mod" || \
-          -f "$candidate/package.json" || -f "$candidate/pyproject.toml" || \
-          -f "$candidate/mix.exs" || -f "$candidate/build.zig" || \
-          -f "$candidate/Package.swift" || -f "$candidate/CMakeLists.txt" ]]; then
-      extract_project "$candidate" "$name"
-      count=$((count + 1))
-    else
-      for sub in "$candidate"/*/; do
-        [[ -d "$sub" ]] || continue
-        local subname=$(basename "$sub")
-        [[ "$subname" == _* || "$subname" == "build" || "$subname" == "docs" ]] && continue
-        extract_project "$sub" "$subname"
-        count=$((count + 1))
-      done
-    fi
+# Print "<depth> <dir>" for each package below a source tree: a directory with a build file, or
+# one of the first two levels with a src directory.
+discover() {
+  local root="$1" dir rel up glob
+  {
+    find "$root" -mindepth 2 -maxdepth 6 -type d \( "${SKIP_DIRS[@]}" -o -name build -o -name dist -o -name docs -o -name 'archive*' -o -name logs \) -prune -o \
+      -type f \( -name '*.nimble' -o -name Cargo.toml -o -name go.mod -o -name package.json -o -name pyproject.toml \
+        -o -name setup.py -o -name mix.exs -o -name build.zig -o -name Package.swift -o -name CMakeLists.txt \
+        -o -name gleam.toml -o -name '*.cabal' -o -name dune-project -o -name composer.json -o -name Project.toml \
+        -o -name pubspec.yaml -o -name Gemfile -o -name pom.xml -o -name 'build.gradle*' -o -name '*.sbt' \) -print 2>/dev/null | sed 's|/[^/]*$||'
+    for dir in "$root"/*/src "$root"/*/*/src; do [[ -d "$dir" ]] && echo "${dir%/src}"; done
+  } | LC_ALL=C sort -u | while IFS= read -r dir; do
+    rel="${dir#"$root"/}"
+    case "/$rel" in */_*|*/.*|*/node_modules*|*/build/*|*/build|*/docs|*/docs/*|*/target/*|*/vendor/*|*/src) continue ;; esac
+    for glob in ${EXCLUDES[@]+"${EXCLUDES[@]}"}; do
+      # shellcheck disable=SC2254  # the pattern is meant to match
+      case "/$rel" in */$glob) continue 2 ;; esac
+    done
+    up="$dir"
+    while [[ "$up" != "$root" ]]; do
+      is_second_copy "$up" && continue 2
+      up="${up%/*}"
+    done
+    echo "$(tr -cd / <<< "$rel" | wc -c | tr -d ' ') $dir"
   done
+}
 
-  echo "Synced ${count} projects to ${OUTPUT_DIR}/"
+# One sync at a time: two at once would each record the other's work as a change.
+take_lock() {
+  mkdir "$OUTPUT_DIR/.lock" 2>/dev/null && return 0
+  [[ -n "$(find "$OUTPUT_DIR/.lock" -maxdepth 0 -mmin +15 2>/dev/null)" ]] || return 1
+  rmdir "$OUTPUT_DIR/.lock" 2>/dev/null; mkdir "$OUTPUT_DIR/.lock" 2>/dev/null
+}
+
+# Set aside the references whose package is gone from the trees of this run.
+set_aside_stale() {
+  local f name src root
+  for f in "$OUTPUT_DIR"/*.md; do
+    [[ -f "$f" ]] || continue
+    name=$(basename "$f" .md)
+    grep -qxF -- "$name" "$WORK/keep" && continue
+    src=$(sed -n 's/^Source: //p;6q' "$f")
+    for root in "${SOURCE_DIRS[@]}"; do
+      if [[ -n "$src" && "$src" == "$root"/* ]]; then
+        mkdir -p "$OUTPUT_DIR/.stale"; mv "$f" "$OUTPUT_DIR/.stale/"; STALE=$((STALE + 1)); break
+      fi
+    done
+  done
+}
+
+cmd_sync() {
+  local root i depth dir name count=0
+  WRITTEN=0; CHANGED=0; STALE=0
+  [[ ${#SOURCE_DIRS[@]} -eq 0 ]] && SOURCE_DIRS=("$SOURCE_DIR")
+  for i in "${!SOURCE_DIRS[@]}"; do
+    root=$(cd "${SOURCE_DIRS[$i]}" 2>/dev/null && pwd) || { echo "No such source directory: ${SOURCE_DIRS[$i]}" >&2; exit 1; }
+    SOURCE_DIRS[$i]="$root"
+  done
+  mkdir -p "$OUTPUT_DIR"
+  if ! take_lock; then echo "Skipped: another sync is running ($OUTPUT_DIR/.lock)"; return 0; fi
+  WORK=$(mktemp -d "${TMPDIR:-/tmp}/context7local.XXXXXX")
+  trap 'rm -rf "$WORK"; rmdir "$OUTPUT_DIR/.lock" 2>/dev/null' EXIT
+  touch "$WORK/start"; : > "$WORK/keep"
+
+  for root in "${SOURCE_DIRS[@]}"; do discover "$root"; done | LC_ALL=C sort -s -n -k1,1 > "$WORK/found"
+  cut -d' ' -f2- "$WORK/found" > "$WORK/dirs"
+  # A name (whatever its case: the file system may not tell) belongs to the shallowest package;
+  # the others take <parent>-<name>, then one more parent.
+  awk '{ n = split($0, p, "/"); name = p[n]
+         if (n > 1 && tolower(name) ~ /^(nim|gleam|rust|go|python|typescript|js|java)$/) { name = p[--n]; if (tolower(name) in seen) name = name "-" p[n+1] }
+         if (tolower(name) in seen) name = p[n-1] "-" p[n]
+         if (tolower(name) in seen) name = p[n-2] "-" name
+         while (tolower(name) in seen) name = name "-2"
+         seen[tolower(name)]; print name "\t" $0 }' "$WORK/dirs" > "$WORK/named"
+  while IFS=$'\t' read -r name dir; do
+    extract_project "$dir" "$name" < /dev/null
+    count=$((count + 1))
+  done < "$WORK/named"
+  [[ "$LANG_FILTER" == "all" ]] && set_aside_stale
+  date +%s > "$OUTPUT_DIR/.last-sync"
+  echo "Synced to ${OUTPUT_DIR}/: ${count} packages found, ${WRITTEN} written, ${CHANGED} changed, ${STALE} set aside"
+}
+
+# What changed lately: one line per package, or the whole record of one package.
+cmd_changes() {
+  local name="$1" log since
+  if [[ -n "$name" ]]; then
+    log="$OUTPUT_DIR/.changes/$name.md"
+    if [[ -f "$log" ]]; then cat "$log"; else echo "No recorded change: ${name}"; fi
+    return 0
+  fi
+  since=$(date -v-"${DAYS}"d +%F 2>/dev/null || date -d "-${DAYS} days" +%F)
+  local builds=()
+  if [[ -n "$FOR_DIR" ]]; then
+    while IFS= read -r log; do builds+=("$log"); done < <(find "$FOR_DIR" -maxdepth 3 -type d \( -name '.?*' -o -name node_modules -o -name vendor -o -name target \) -prune -o -type f \
+      \( -name '*.nimble' -o -name '*.cfg' -o -name '*.nims' -o -name '*.toml' -o -name package.json -o -name go.mod \) -print 2>/dev/null)
+    [[ ${#builds[@]} -eq 0 ]] && return 0
+  fi
+  for log in "$OUTPUT_DIR"/.changes/*.md; do
+    [[ -f "$log" ]] || continue
+    name=$(basename "$log" .md)
+    if [[ -n "$FOR_DIR" ]]; then
+      [[ "$name" == "$(basename "$FOR_DIR")" ]] && continue
+      grep -qE "(^|[/\"' ])${name//./\\.}([/\"' @]|$)" "${builds[@]}" || continue
+    fi
+    awk -v since="$since" -v name="$name" -v log="$log" '
+      /^## / { on = substr($0, 4) >= since; next }
+      on && /^-/ { gone++ } on && /^\+/ { added++ }
+      END { if (gone + added) printf "%s: %d removed or changed, %d added since %s (%s)\n", name, gone, added, since, log }' "$log"
+  done
 }
 
 cmd_list() {
@@ -462,16 +743,22 @@ cmd_search() {
 
 cmd_help() {
   cat << 'HELP'
-context7local — Local API reference for AI coding assistants (v1.1.0)
+context7local — Local API reference for AI coding assistants (v0.2.0)
 
 Commands:
   sync      Extract API signatures from local projects
+  changes   Show which APIs changed, or the record of one project
   list      List available project references
   get       Show API reference for a project
   search    Search across all project APIs
 
 Options:
-  --source-dir <path>   Source directory to scan (default: cwd or CONTEXT7_SOURCE)
+  --source-dir <path>   Source directory to scan (default: cwd or CONTEXT7_SOURCE);
+                        repeat it to sync several trees as one set
+  --exclude <glob>      Leave out packages whose path ends so, e.g. "group/*" (repeatable)
+  --force               Read every project again, also those with no newer file
+  --for <dir>           changes: only the packages this project depends on
+  --days <n>            changes: how far back (default: 7)
   --output-dir <path>   Output directory (default: ~/.context7 or CONTEXT7_DIR)
   --lang <language>     Filter: nim, python, rust, go, typescript, java, kotlin,
                         swift, csharp, ruby, elixir, scala, dart, zig, c, cpp,
@@ -503,19 +790,26 @@ main() {
   local cmd="${1:-help}"
   shift 2>/dev/null || true
 
+  local args=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --source-dir) SOURCE_DIR="$2"; shift 2 ;;
+      --source-dir) SOURCE_DIRS+=("$2"); shift 2 ;;
       --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
       --lang) LANG_FILTER="$2"; shift 2 ;;
+      --exclude) EXCLUDES+=("$2"); shift 2 ;;
+      --for) FOR_DIR=$(cd "$2" && pwd) || exit 1; shift 2 ;;
+      --days) DAYS="$2"; shift 2 ;;
+      --force) FORCE=1; shift ;;
       --version) echo "context7local ${VERSION}"; exit 0 ;;
       --help|-h) cmd_help; exit 0 ;;
-      *) break ;;
+      *) args+=("$1"); shift ;;
     esac
   done
+  set -- ${args[@]+"${args[@]}"}
 
   case "$cmd" in
     sync) cmd_sync ;;
+    changes) cmd_changes "${1:-}" ;;
     list) cmd_list ;;
     get) cmd_get "${1:-}" ;;
     search) cmd_search "${1:-}" ;;

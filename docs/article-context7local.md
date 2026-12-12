@@ -17,7 +17,7 @@ Claude Code や Cursor などのAIコーディングアシスタントは、npm 
 これが現実に引き起こす問題:
 
 ```
-あなた: interpretation-graph の Node にラベルを追加する関数を使って
+あなた: graph-lib の Node にラベルを追加する関数を使って
 Claude: addLabel(node, "text") のような関数を作りましょう
 実際:   addNode*(ig, Node(label: "text")) が正しいAPI
 ```
@@ -85,10 +85,10 @@ grep -n 'proc \|func ' src/*.nim | grep '\*('
 ### 出力例
 
 ```markdown
-# interpretation-graph (nim) — API Reference
+# graph-lib (nim) — API Reference
 Updated: 2026-04-11
 
-> Paraconsistent logic library using Belnap four-valued logic
+> Graph data structures using Belnap four-valued logic
 
 ## relevance/distance.nim
 \```nim
@@ -160,12 +160,12 @@ context7local sync --source-dir ~/myorg/sources --lang rust
 ```bash
 # 一覧表示
 context7local list
-# interpretation-graph          (nim)        Paraconsistent logic library
+# graph-lib                     (nim)        Graph data structures
 # my-web-app                    (typescript) React dashboard
 # auth-service                  (go)         OAuth2 authentication
 
 # 特定プロジェクトの API を表示
-context7local get interpretation-graph
+context7local get graph-lib
 
 # 横断検索
 context7local search "HttpClient"
@@ -188,7 +188,7 @@ curl -o ~/.claude/skills/context7local/SKILL.md \
 登録後、Claude Code 内で:
 
 ```
-/context7local interpretation-graph      # ライブラリの API を表示
+/context7local graph-lib      # ライブラリの API を表示
 /context7local search parseJson          # 全プロジェクトから検索
 ```
 
@@ -240,7 +240,7 @@ export CONTEXT7_DIR="$HOME/.context7"
 
 ```
 ~/.context7/                          # 生成された API リファレンス
-├── interpretation-graph.md           # Nim ライブラリ
+├── graph-lib.md                      # Nim ライブラリ
 ├── auth-service.md                   # Go サービス
 ├── my-web-app.md                     # TypeScript アプリ
 └── ...                               # プロジェクト数分

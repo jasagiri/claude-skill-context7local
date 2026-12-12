@@ -23,8 +23,10 @@ DATE=$(date +%F)
 
 extract_nim() {
   local f="$1"
-  grep -n '^\s*\w\+\*\s*=\s*\(object\|enum\|ref\|distinct\|tuple\)' "$f" 2>/dev/null || true
-  grep -n 'proc \|func \|method \|template \|macro \|converter ' "$f" 2>/dev/null | grep '\*(' 2>/dev/null || true
+  # A generic's parameters and a pragma stand between the `*` and what follows:
+  # `Gen*[T] = proc …`, `Mode* {.pure.} = enum`, `proc forAll*[T](…)`.
+  grep -nE '^\s*\w+\*\s*(\[[^]]*\])?\s*(\{\.[^}]*\.\})?\s*=\s*(object|enum|ref|distinct|tuple|proc|concept)' "$f" 2>/dev/null || true
+  grep -nE '^\s*(proc|func|method|template|macro|converter|iterator) ' "$f" 2>/dev/null | grep -E '\*(\(|\[)' 2>/dev/null || true
 }
 
 extract_python() {
